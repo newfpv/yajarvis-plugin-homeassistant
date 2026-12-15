@@ -1,63 +1,55 @@
-# Home Assistant — модуль Rust
+<p align="center">
+  <a href="https://github.com/newfpv/yajarvis-plugin-homeassistant/releases/latest"><img src="assets/hero.png" alt="Home Assistant — официальный плагин YaJarvis. Устройства, сцены и уборка комнат. Скрипты и автоматизации Джарвис создаёт голосом прямо в вашем HA." width="100%"></a>
+</p>
 
-Исходники: `jarvis/modules/homeassistant/`. Это отдельная библиотека, не зависящая
-от ядра и Go. В сборку входит только при выборе Cargo feature `homeassistant`.
-Lua-плагины и встроенные модули используют один хост: установка, включение,
-выключение и удаление доступны на странице «Плагины».
+<p align="center">
+  <a href="#установка"><img src="assets/btn-install.png" height="44" alt="Установить из панели"></a>&nbsp;&nbsp;
+  <a href="https://github.com/newfpv/yajarvis-plugin-homeassistant/releases/latest"><img src="assets/btn-release.png" height="44" alt="Последний релиз"></a>&nbsp;&nbsp;
+  <a href="https://docs.neewfpv.com/yajarvis/"><img src="assets/btn-wiki.png" height="44" alt="Открыть Вики"></a>
+</p>
 
-```sh
-JARVIS_FEATURES=homeassistant scripts/rs-build.sh 0.9.71-rs
-# Напрямую:
-cd jarvis
-cargo build --release --target aarch64-unknown-linux-musl --features homeassistant
-```
+<p align="center">
+  <a href="https://github.com/newfpv/yajarvis-plugin-homeassistant/releases/latest"><img src="https://img.shields.io/github/v/release/newfpv/yajarvis-plugin-homeassistant?style=flat-square&amp;label=release&amp;color=23232e&amp;labelColor=14141b" alt="Последний релиз"></a>
+  <a href="https://github.com/newfpv/yajarvis-plugin-homeassistant/actions/workflows/release.yml"><img src="https://img.shields.io/github/actions/workflow/status/newfpv/yajarvis-plugin-homeassistant/release.yml?style=flat-square&amp;label=build&amp;color=23232e&amp;labelColor=14141b" alt="Сборка"></a>
+  <a href="https://github.com/newfpv/yajarvis-plugin-homeassistant/stargazers"><img src="https://img.shields.io/github/stars/newfpv/yajarvis-plugin-homeassistant?style=flat-square&amp;color=23232e&amp;labelColor=14141b" alt="Звёзды"></a>
+  <img src="https://img.shields.io/badge/Rust-23232e?style=flat-square&amp;labelColor=14141b" alt="Rust">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-23232e?style=flat-square&amp;labelColor=14141b" alt="Лицензия MIT"></a>
+</p>
 
-После установки этой сборки модуль появляется в каталоге. Его кнопка «Установить»
-использует манифест из самой сборки и не загружает исполняемый файл.
-Настройка сервера и долгосрочного токена — через существующий экран Home Assistant.
-Совместимы прежние `settings.json`, привязки комнат и голосовые инструменты.
-Манифест можно также загрузить ZIP-архивом: в корне должен лежать `plugin.json`.
+<br>
 
-Поддерживается:
+<p align="center">
+  <img src="assets/features.png" alt="Возможности плагина «Home Assistant»" width="100%">
+</p>
 
-- список устройств, контекст для модели, включение/выключение и состояние;
-- пылесос: запуск, пауза, остановка, возврат на базу;
-- распознавание коротких команд пылесосу без модели;
-- уборка комнаты через script, notify или text с повторным чтением карты;
-- поиск комнат и связей устройств через реестр WebSocket;
-- свежие подтверждения результата; старый ответ не подтверждает новую команду;
-- остановка мойки/сушки базы, связанной с нужным пылесосом;
-- отмена текущих HTTP/WebSocket-запросов при выключении модуля.
+## Возможности
 
-Отдельный модуль имеет приоритет над Home Assistant из прежнего плагина «Умный дом».
-После выключения или удаления выбранного модуля старый провайдер не включается автоматически.
-Прежний объединённый плагин остаётся переходным способом работы остальных подключений.
-
-Выключение останавливает модуль. Для удаления его кода и зависимостей из бинарника
-нужна сборка без `homeassistant`. Автоматическая пересборка Rust-ядра при выборе
-модулей в панели пока не реализована.
-
-Проверки:
-
-```sh
-cd jarvis
-cargo test --workspace --features homeassistant
-cargo test -p jarvis --no-default-features
-```
-
-Тесты используют локальный HTTP/WebSocket-сервер и не обращаются к реальному дому.
+- Управление устройствами и сценами Home Assistant голосом.
+- Уборка выбранных комнат.
+- Скрипты и автоматизации, созданные голосом, сразу появляются в редакторе HA.
+- Фразы из автоматизаций с триггером «Предложение» работают сразу после «Джарвис» (вместе с плагином «Быстрые фразы»).
 
 ## Установка
 
-Официальный плагин [YaJarvis](https://github.com/newfpv/YaJarvis): панель колонки → «Плагины» → «Каталог» → «Home Assistant» → «Установить».
-Колонка скачивает архив из [последнего релиза](https://github.com/newfpv/yajarvis-plugin-homeassistant/releases/latest)
-и сверяет его контрольную сумму.
+1. Откройте панель колонки с [YaJarvis](https://github.com/newfpv/YaJarvis) 0.10.0 или новее.
+2. «Плагины» → «Каталог» → «Home Assistant» → «Установить».
 
-## Выпуск версии
+Колонка сама скачает архив из [последнего релиза](https://github.com/newfpv/yajarvis-plugin-homeassistant/releases/latest), сверит контрольную сумму
+и будет обновлять плагин, когда выйдет новая версия. Подходят колонки на arm64 и armv7.
 
-1. Поднимите `version` в `plugin.json` и `version` в `Cargo.toml`.
-2. Поставьте тег `v<версия>` и отправьте его: `git tag v1.2.3 && git push origin v1.2.3`.
-3. GitHub Actions соберёт архив и опубликует релиз. Каталог в ядре берёт версию из `plugins/index.json`
-   репозитория YaJarvis — обновите её там же.
+## Настройки
 
-Лицензия: MIT.
+Настройки плагина — на его странице в панели колонки: «Плагины» → «Home Assistant». Там же вход в аккаунт, если он нужен.
+
+## Для разработчиков
+
+```sh
+cargo test --locked --workspace   # тесты
+sh build.sh                       # dist/jarvis-plugin-arm64.zip и armv7 (нужны Rust, zig и cargo-zigbuild)
+```
+
+Выпуск версии: поднимите `version` в `plugin.json`, поставьте тег `v<версия>` и отправьте его —
+GitHub Actions соберёт архив, `SHA256SUMS` и опубликует релиз. Каталог плагинов берёт версию из
+[`plugins/index.json`](https://github.com/newfpv/YaJarvis/blob/main/plugins/index.json) ядра — обновите её там же.
+
+<p align="center"><sub>Официальный плагин <a href="https://github.com/newfpv/YaJarvis">YaJarvis</a> · MIT</sub></p>
