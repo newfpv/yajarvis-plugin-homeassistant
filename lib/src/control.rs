@@ -54,6 +54,28 @@ fn filter_attributes(attrs: &Value) -> Value {
     Value::Object(out)
 }
 
+fn normalize_vacuum_start(args: &mut Value) -> Result<(), String> {
+    let action = args["action"].as_str().unwrap_or("").trim();
+    let raw = action == "call_service" && args["service"].as_str().is_some_and(|s| s.trim() == "vacuum.start");
+    let id = args["entity_id"].as_str().or_else(|| args["data"]["entity_id"].as_str()).unwrap_or("").trim();
+    if !raw && !(matches!(action, "start" | "turn_on") && (id.starts_with("vacuum.") || args["domain"] == "vacuum")) {
+        return Ok(());
+    }
+    let room = ["room", "area"].iter()
+        .flat_map(|key| [&args[*key], &args["data"][*key]])
+        .find_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()));
+    let rooms = args.get("rooms").or_else(|| args["data"].get("rooms"));
+    if room.is_some() || rooms.is_some() || !args["data"]["area_id"].is_null() {
+        if !id.is_empty() && !id.starts_with("vacuum.") || args["entity_id"].is_array() || args["data"]["entity_id"].is_array() {
+            return Err("Для уборки комнаты укажи один пылесос.".into());
+        }
+        *args = json!({"action":"clean_room", "entity_id":id, "room":room, "rooms":rooms});
+    } else if raw && id.starts_with("vacuum.") && args["data"].as_object().is_none_or(|d| d.keys().all(|k| k == "entity_id")) {
+        *args = json!({"action":"start", "entity_id":id});
+    }
+    Ok(())
+}
+
 impl Client {
     pub(crate) async fn control(&self, args: Value) -> String {
         match self.try_control(args).await {
@@ -62,7 +84,9 @@ impl Client {
         }
     }
 
-    pub(super) async fn try_control(&self, args: Value) -> Result<String, String> {
+    pub(super) async fn try_control(&self, mut args: Value) -> Result<String, String> {
+        // A room is a cleaning target, never a hint to start the whole apartment.
+        normalize_vacuum_start(&mut args)?;
         let a = args.as_object().ok_or("Не понял команду Home Assistant.")?;
         let get = |key: &str| a.get(key).and_then(Value::as_str).unwrap_or("").trim();
         let action = get("action");
@@ -271,6 +295,10 @@ impl Client {
             }
         }
 
+        let vacuum_start = domain == "vacuum" && service == "start";
+        if vacuum_start && e.state == "cleaning" {
+            return Ok("Пылесос уже убирает. Повторно уборку не запускал.".into());
+        }
         self.service(svc_domain, service, data).await.map_err(|e| match &unavailable {
             Some(name) => format!("Устройство «{name}» сейчас недоступно: {e}"),
             None => format!("Команда не выполнена: {e}"),
@@ -355,6 +383,9 @@ impl Client {
             if let Ok(result) = tokio::time::timeout(Duration::from_secs(3), wait).await {
                 return Ok(result);
             }
+        }
+        if vacuum_start {
+            return Err("Не удалось подтвердить запуск уборки. Home Assistant принял команду, но пылесос не сообщил о начале уборки.".into());
         }
         Ok(format!(
             "Команда для «{}» передана в Home Assistant.",
@@ -540,12 +571,13 @@ impl Client {
             }
         }
 
-        // Single room preserves exact legacy behavior + ack wait
+        // A service response alone does not confirm that the robot started.
         if resolved.len() == 1 {
             let r = resolved[0];
             let room_label = &room_queries[0];
             let result_entity = r.result_entity.clone();
-            let result_vacuum = r.vacuum.clone();
+            let result_vacuum = r.vacuum.as_str();
+            let was_cleaning = find(result_vacuum).is_some_and(|e| e.state == "cleaning");
             let mut ids = r.room_ids.clone();
             if !r.info_entity.is_empty() {
                 let map = find(&r.info_entity)
@@ -605,48 +637,45 @@ impl Client {
                 .await
                 .map_err(|e| format!("Команда не выполнена: {e}"))?;
             self.cache.lock().unwrap().fetched = None;
-            if !result_entity.is_empty() {
+            if !result_entity.is_empty() || (!result_vacuum.is_empty() && !was_cleaning) {
                 let wait = async {
                     loop {
-                        if !result_vacuum.is_empty()
-                            && let Ok(robot) = self.state(&result_vacuum).await
-                            && robot.state == "cleaning"
-                            && robot
-                                .last_updated
-                                .parse::<jiff::Timestamp>()
-                                .is_ok_and(|t| t > requested)
-                        {
-                            return Some(format!(
-                                "Пылесос начал уборку по команде для комнаты «{room_label}»."
-                            ));
-                        }
-                        if let Ok(result) = self.state(&result_entity).await
+                        if !result_entity.is_empty()
+                            && let Ok(result) = self.state(&result_entity).await
                             && result.newer_than(requested)
                         {
                             let ack: Value =
                                 serde_json::from_str(&result.state).unwrap_or_default();
                             if let Some(code) = ack["code"].as_i64() {
-                                return Some(if code == 0 {
-                                    format!(
+                                return if code == 0 {
+                                    Ok(format!(
                                         "Пылесос подтвердил команду уборки комнаты «{room_label}»."
-                                    )
+                                    ))
                                 } else {
-                                    format!(
+                                    Err(format!(
                                         "Пылесос отклонил уборку комнаты «{room_label}», код {code}."
-                                    )
-                                });
+                                    ))
+                                };
                             }
+                        }
+                        // A script can start asynchronously and has no Xiaomi result sensor.
+                        // A fresh battery update on an already moving robot proves nothing.
+                        if !was_cleaning && !result_vacuum.is_empty()
+                            && let Ok(robot) = self.state(result_vacuum).await
+                            && robot.state == "cleaning" && robot.newer_than(requested)
+                        {
+                            return Ok(format!("Пылесос начал уборку. Выбрана комната «{room_label}»."));
                         }
                         tokio::time::sleep(Duration::from_millis(400)).await;
                     }
                 };
-                if let Ok(Some(result)) = tokio::time::timeout(Duration::from_secs(6), wait).await
+                if let Ok(result) = tokio::time::timeout(Duration::from_secs(5), wait).await
                 {
-                    return Ok(result);
+                    return result;
                 }
             }
-            return Ok(format!(
-                "Команда уборки комнаты «{room_label}» передана. Жду подтверждения от пылесоса."
+            return Err(format!(
+                "Не удалось подтвердить уборку комнаты «{room_label}». Home Assistant принял команду, но подтверждения от пылесоса нет."
             ));
         }
 
@@ -690,7 +719,7 @@ impl Client {
             self.cache.lock().unwrap().fetched = None;
             let names: Vec<&str> = resolved.iter().map(|r| r.name.as_str()).collect();
             return Ok(format!(
-                "Пылесос получил команду уборки комнат: {}.",
+                "Команда для комнат «{}» передана в Home Assistant. Начало уборки не подтверждено.",
                 names.join(", ")
             ));
         }
@@ -713,7 +742,7 @@ impl Client {
         self.cache.lock().unwrap().fetched = None;
         let names: Vec<&str> = resolved.iter().map(|r| r.name.as_str()).collect();
         Ok(format!(
-            "Команда уборки комнат ({}) передана в Home Assistant.",
+            "Команда для комнат «{}» передана в Home Assistant. Начало уборки не подтверждено.",
             names.join(", ")
         ))
     }

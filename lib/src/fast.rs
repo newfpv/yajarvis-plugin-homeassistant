@@ -266,6 +266,10 @@ fn answer_is_error(res: &str) -> bool {
         || res.starts_with("Устройство ")
         || res.starts_with("Такое ")
         || res.starts_with("Сценарий ")
+        || res.starts_with("Пылесос отклонил")
+        || res.starts_with("Для этой комнаты")
+        || res.starts_with("Уборка комнаты")
+        || res.ends_with("Начало уборки не подтверждено.")
 }
 
 async fn apply_batch(c: &Client, items: Vec<Value>) -> Value {

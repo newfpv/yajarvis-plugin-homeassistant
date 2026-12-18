@@ -15,7 +15,11 @@ pub(crate) fn room_mention(text: &str, name: &str) -> bool {
         })
 }
 pub(crate) fn binding_name(r: &Room, name: &str) -> bool {
-    norm(&r.name) == norm(name) || r.aliases.iter().any(|a| norm(a) == norm(name))
+    let same = |candidate: &str| {
+        norm(candidate) == norm(name)
+            || (room_mention(name, candidate) && room_mention(candidate, name))
+    };
+    same(&r.name) || r.aliases.iter().any(|a| same(a))
 }
 pub(crate) fn binding_mention(text: &str, r: &Room) -> bool {
     room_mention(text, &r.name) || r.aliases.iter().any(|a| room_mention(text, a))
@@ -26,6 +30,15 @@ impl Client {
             return false;
         }
         let n = bare(text);
+        // «В спальне пылесос включи», «В спальню отправь пылесос».
+        // Only accept a direct request, never a question, a negation or a schedule.
+        if n.starts_with("в ") || n.starts_with("на ") {
+            let words: Vec<_> = n.split_whitespace().collect();
+            return words.len() <= 9 && words.iter().any(|w| matches!(*w, "пылесос" | "пылик" | "уборку"))
+                && words.iter().any(|w| matches!(*w, "включи" | "запусти" | "отправь" | "начни"))
+                && !words.iter().any(|w| matches!(*w, "не" | "если" | "когда" | "через" | "завтра" | "потом" | "базу" | "зарядку" | "паузу" | "свет" | "музыку"))
+                && self.cfg.rooms.iter().any(|r| binding_mention(&n, r));
+        }
         if ![
             "включи ",
             "запусти ",
@@ -140,6 +153,10 @@ impl Client {
             }
             .into();
         }
+        // A script can be bound to a room without a specific vacuum.
+        let entity = if action == "clean_room" && self.cfg.rooms.iter().any(|r| {
+            r.vacuum.is_empty() && rooms_matched.contains(&r.name.as_str())
+        }) { "" } else { entity };
         let payload = if rooms_matched.len() > 1 {
             json!({"entity_id": entity, "action": action, "rooms": rooms_matched})
         } else {
