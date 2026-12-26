@@ -1990,3 +1990,80 @@ async fn device_split_updates_and_preserves_in_panel_and_settings() {
     let unsplit = ha.request(edit(validated, json!({"device_id": "mi_sensor2_dev", "split": false}))).await.unwrap();
     assert!(unsplit.get("split_devices").is_none());
 }
+
+/// #2: у камеры Tapo кнопки поворота — отдельные сущности с короткими именами.
+#[tokio::test]
+async fn device_buttons_are_visible_to_the_assistant_and_found_by_the_device_name() {
+    let entities = json!([
+        {"entity_id": "camera.tapo_c225_live", "state": "idle", "attributes": {"friendly_name": "Камера в зале"}},
+        {"entity_id": "switch.tapo_c225_privacy", "state": "off", "attributes": {"friendly_name": "Приватность"}},
+        {"entity_id": "button.tapo_c225_pan_right", "state": "unknown", "attributes": {"friendly_name": "Поворот вправо"}},
+        {"entity_id": "button.tapo_c225_tilt_up", "state": "unknown", "attributes": {"friendly_name": "Наклон вверх"}},
+        {"entity_id": "button.tapo_c225_reboot", "state": "unknown", "attributes": {"friendly_name": "Перезагрузка"}},
+        {"entity_id": "button.tapo_c225_secret", "state": "unknown", "attributes": {"friendly_name": "Скрытая"}},
+        {"entity_id": "button.tapo_c225_banned", "state": "unknown", "attributes": {"friendly_name": "Исключённая"}},
+        {"entity_id": "number.tapo_c225_pan_degrees", "state": "10", "attributes": {"friendly_name": "Угол поворота"}},
+        {"entity_id": "button.alone", "state": "unknown", "attributes": {"friendly_name": "Без устройства"}}
+    ]);
+    let states = entities.clone();
+    let app = Router::new()
+        .route("/api/states", get(move || { let s = states.clone(); async move { Json(s) } }))
+        .route("/api/websocket", get(move |upgrade: WebSocketUpgrade| {
+            let entities = entities.clone();
+            async move {
+                upgrade.on_upgrade(move |mut ws: WebSocket| async move {
+                    ws.send(Message::Text(json!({"type": "auth_required"}).to_string().into())).await.unwrap();
+                    let _ = ws.recv().await;
+                    ws.send(Message::Text(json!({"type": "auth_ok"}).to_string().into())).await.unwrap();
+                    while let Some(Ok(Message::Text(txt))) = ws.recv().await {
+                        let v: Value = serde_json::from_str(&txt).unwrap();
+                        let reply = match v["type"].as_str().unwrap_or("") {
+                            "config/entity_registry/list" => Value::Array(entities.as_array().unwrap().iter().filter(|e| e["entity_id"] != "button.alone").map(|e| {
+                                let id = e["entity_id"].as_str().unwrap();
+                                let category = if id.ends_with("reboot") { json!("config") } else { Value::Null };
+                                let hidden = if id.ends_with("secret") { json!("user") } else { Value::Null };
+                                json!({"entity_id": id, "device_id": "cam", "entity_category": category, "hidden_by": hidden})
+                            }).collect()),
+                            "config/area_registry/list" => json!([{"area_id": "zal", "name": "Зал"}]),
+                            "config/device_registry/list" => json!([{"id": "cam", "area_id": "zal", "name": "tapo", "name_by_user": "Наблюдатель"}]),
+                            "get_states" => entities.clone(),
+                            _ => Value::Null,
+                        };
+                        if ws.send(Message::Text(json!({"id": v["id"], "type": "result", "success": true, "result": reply}).to_string().into())).await.is_err() { break; }
+                    }
+                })
+            }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    let ha = HomeAssistant::new().unwrap();
+    let cfg = json!({"url": url, "token": "buttons-test", "exclude_entities": ["button.tapo_c225_banned"]});
+    let mut ctx = String::new();
+    for _ in 0..60 {
+        ctx = ha.request(json!({"op": "context", "config": cfg})).await.unwrap().as_str().unwrap_or("").to_string();
+        if ctx.contains("[Зал]") { break; }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let line = ctx.lines().find(|l| l.starts_with("camera.tapo_c225_live")).unwrap_or_else(|| panic!("{ctx}"));
+    assert!(line.contains("button.tapo_c225_pan_right «Поворот вправо»") && line.contains("button.tapo_c225_tilt_up"), "{line}");
+    assert!(ctx.contains("действием press"), "{ctx}");
+    for hidden in ["reboot", "secret", "banned", "button.alone"] {
+        assert!(!ctx.contains(hidden), "{hidden}: {ctx}");
+    }
+    let search = |args: Value| { let (ha, cfg) = (&ha, cfg.clone()); async move {
+        ha.request(json!({"op": "control", "config": cfg, "args": args.to_string()})).await.unwrap().as_str().unwrap_or("").to_string()
+    } };
+    // По имени устройства, по имени с действием и по куску entity_id
+    let all = search(json!({"action": "search", "domain": "button", "query": "Наблюдатель"})).await;
+    assert!(all.contains("pan_right") && all.contains("tilt_up") && all.contains("устройство «Наблюдатель»"), "{all}");
+    assert!(!all.contains("secret") && !all.contains("banned"), "{all}");
+    let right = search(json!({"action": "search", "query": "наблюдатель вправо"})).await;
+    assert!(right.contains("pan_right") && !right.contains("tilt_up"), "{right}");
+    let id = search(json!({"action": "search", "domain": "button", "query": "tapo_c225_"})).await;
+    assert!(id.contains("pan_right") && id.contains("tilt_up"), "{id}");
+    let number = search(json!({"action": "search", "domain": "number", "query": "Наблюдатель"})).await;
+    assert!(number.contains("number.tapo_c225_pan_degrees"), "{number}");
+    ha.stop();
+    task.abort();
+}

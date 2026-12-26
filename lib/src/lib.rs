@@ -1072,6 +1072,41 @@ impl Client {
         self.is_entity_excluded(&e.entity_id)
     }
 
+    /// Кнопки устройства рядом с ним самим: поворот камеры, «заварить», «открыть лоток».
+    /// Ключ — сущность, к строке которой дописать. Служебные кнопки (перезагрузка, опознание) не показываем.
+    fn device_buttons(&self, entities: &[Entity], shown: &[&Entity]) -> BTreeMap<String, String> {
+        const MAX_BUTTONS: usize = 8;
+        let st = self.ws.state.read().unwrap();
+        let device = |id: &str| st.entity_meta.get(id).and_then(|m| m.device_id.clone()).filter(|d| !d.is_empty());
+        let mut owner: BTreeMap<String, &Entity> = BTreeMap::new();
+        for e in shown {
+            let Some(id) = device(&e.entity_id) else { continue };
+            let main = |e: &Entity| !matches!(e.domain(), "sensor" | "binary_sensor" | "switch");
+            let slot = owner.entry(id).or_insert(e);
+            if main(e) && !main(slot) {
+                *slot = e;
+            }
+        }
+        let mut names: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for e in entities {
+            if e.domain() != "button"
+                || e.state == "unavailable"
+                || self.cfg.exclude_domains.iter().any(|d| d == "button")
+                || self.cfg.exclude_entities.contains(&e.entity_id)
+                || st.is_hidden_or_disabled(&e.entity_id)
+                || st.entity_meta.get(&e.entity_id).is_some_and(|m| m.entity_category.is_some())
+            {
+                continue;
+            }
+            let Some(main) = device(&e.entity_id).and_then(|id| owner.get(&id)) else { continue };
+            let list = names.entry(main.entity_id.clone()).or_default();
+            if list.len() < MAX_BUTTONS {
+                list.push(format!("{} «{}»", e.entity_id, e.name()));
+            }
+        }
+        names.into_iter().map(|(id, list)| (id, format!("; кнопки: {}", list.join(", ")))).collect()
+    }
+
     async fn context(&self) -> String {
         if !self.cfg.ready() {
             return String::new();
@@ -1102,6 +1137,7 @@ impl Client {
             .filter(|e| !self.is_excluded(e) && e.in_context())
             .collect();
 
+        let mut buttons = self.device_buttons(&entities, &filtered);
         let (area_names, script_fields): (BTreeMap<String, String>, BTreeMap<String, Vec<String>>) = {
             let st = self.ws.state.read().unwrap();
             let areas = filtered
@@ -1152,11 +1188,12 @@ impl Client {
                     }
                 };
                 let line = format!(
-                    "{} «{}»{}: {}\n",
+                    "{} «{}»{}: {}{}\n",
                     e.entity_id,
                     e.name(),
                     extra,
-                    e.state_description()
+                    e.state_description(),
+                    buttons.remove(&e.entity_id).unwrap_or_default()
                 );
                 if included >= MAX_ENTITIES || text.len() + line.len() > MAX_BYTES {
                     break 'outer;
@@ -1166,6 +1203,9 @@ impl Client {
             }
         }
 
+        if text.contains("; кнопки: ") {
+            text += "Кнопки устройства (например, поворот камеры) нажимай действием press с entity_id кнопки. Его числовые настройки и режимы найдёт search по имени устройства.\n";
+        }
         let has = |d: &str| filtered.iter().any(|e| e.domain() == d);
         if has("vacuum") {
             text += "Выключить пылесос означает остановить уборку: действие stop для vacuum. Переключатели дочерних функций не управляют питанием робота. ";

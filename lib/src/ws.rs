@@ -55,6 +55,15 @@ pub(crate) struct LiveState {
 }
 
 impl LiveState {
+    /// Имя устройства HA, которому принадлежит сущность, или пусто.
+    pub fn device_name(&self, entity_id: &str) -> &str {
+        self.entity_meta
+            .get(entity_id)
+            .and_then(|m| m.device_id.as_deref())
+            .and_then(|id| self.devices.get(id))
+            .map_or("", |d| d.name.as_str())
+    }
+
     pub fn area_for_entity(&self, entity_id: &str) -> Option<&AreaInfo> {
         let meta = self.entity_meta.get(entity_id)?;
         let area_id = meta

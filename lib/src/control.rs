@@ -823,7 +823,14 @@ impl Client {
                         && (norm(&al.name).contains(&q_norm)
                             || (!q_stems.is_empty() && subset_stems(&q_stems, &stems(&al.name))))
                 });
-                let text_hit = e.entity_id.to_lowercase().contains(&q_norm)
+                // «Поворот вправо» сам по себе безымянный: ищем и по устройству, которому он принадлежит.
+                let device = st.device_name(&e.entity_id);
+                let device_hit = !device.is_empty()
+                    && (norm(device).contains(&q_norm)
+                        || (!q_stems.is_empty() && subset_stems(&q_stems, &stems(&format!("{device} {}", e.name())))));
+                let text_hit = device_hit
+                    || e.entity_id.to_lowercase().contains(&query.to_lowercase())
+                    || norm(&e.entity_id).contains(&q_norm)
                     || norm(e.name()).contains(&q_norm)
                     || norm(area_name).contains(&q_norm)
                     || (!q_stems.is_empty()
@@ -837,8 +844,14 @@ impl Client {
             let area_tag = area
                 .map(|ar| format!(" [{}]", ar.name))
                 .unwrap_or_default();
+            let device = st.device_name(&e.entity_id);
+            let device_tag = if device.is_empty() || norm(e.name()).contains(&norm(device)) {
+                String::new()
+            } else {
+                format!(" (устройство «{device}»)")
+            };
             hits.push(format!(
-                "{} «{}»{area_tag}: {}",
+                "{} «{}»{device_tag}{area_tag}: {}",
                 e.entity_id,
                 e.name(),
                 e.state_description()
