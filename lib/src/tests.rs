@@ -1171,6 +1171,107 @@ async fn live_ws_sync_populates_areas_and_fast_aliases() {
 }
 
 #[tokio::test]
+async fn ha_entity_aliases_merge_with_manual_aliases_in_context_search_and_fast() {
+    let (tx, _rx) = tokio::sync::broadcast::channel::<String>(16);
+    let tx_ws = tx.clone();
+    let app = Router::new()
+        .route("/api/states", get(|| async {
+            Json(json!([{"entity_id": "light.desk", "state": "on", "attributes": {"friendly_name": "Подсветка"}}]))
+        }))
+        .route("/api/states/light.desk", get(|| async {
+            Json(json!({"entity_id": "light.desk", "state": "on", "attributes": {"friendly_name": "Подсветка"}}))
+        }))
+        .route("/api/websocket", get(move |upgrade: WebSocketUpgrade| {
+            let mut rx = tx_ws.subscribe();
+            async move {
+                upgrade.on_upgrade(move |mut ws: WebSocket| async move {
+                    ws.send(Message::Text(json!({"type": "auth_required"}).to_string().into())).await.unwrap();
+                    let _ = ws.recv().await;
+                    ws.send(Message::Text(json!({"type": "auth_ok"}).to_string().into())).await.unwrap();
+                    loop {
+                        tokio::select! {
+                            msg = ws.recv() => {
+                                let Some(Ok(Message::Text(txt))) = msg else { break };
+                                let v: Value = serde_json::from_str(&txt).unwrap();
+                                let id = v["id"].clone();
+                                let reply = match v["type"].as_str().unwrap_or("") {
+                                    "config/entity_registry/list" => json!([
+                                        {"entity_id": "light.desk", "area_id": "zal", "aliases": ["столик", "desk light"]}
+                                    ]),
+                                    "config/area_registry/list" => json!([
+                                        {"area_id": "zal", "name": "Зал"}
+                                    ]),
+                                    "config/device_registry/list" => json!([]),
+                                    "get_states" => json!([
+                                        {"entity_id": "light.desk", "state": "on", "attributes": {"friendly_name": "Подсветка"}}
+                                    ]),
+                                    _ => Value::Null,
+                                };
+                                ws.send(Message::Text(json!({"id": id, "type": "result", "success": true, "result": reply}).to_string().into())).await.unwrap();
+                            }
+                            ev = rx.recv() => {
+                                if let Ok(msg) = ev {
+                                    let _ = ws.send(Message::Text(msg.into())).await;
+                                }
+                            }
+                        }
+                    }
+                })
+            }
+        }))
+        .route("/api/services/light/turn_on", post(|| async { Json(json!([])) }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+
+    let ha = HomeAssistant::new().unwrap();
+    // Ручной псевдоним «столик» совпадает с алиасом HA — он не должен задвоиться.
+    let cfg = json!({
+        "url": url,
+        "token": "ws-test",
+        "aliases": [
+            {"name": "стол", "entity_id": "light.desk", "area": "Зал"},
+            {"name": "столик", "entity_id": "light.desk", "area": "Зал"}
+        ]
+    });
+    let _ = ha.request(json!({"op": "info", "config": cfg})).await.unwrap();
+    for _ in 0..30 {
+        let info = ha.request(json!({"op": "info", "config": cfg})).await.unwrap();
+        if info["ws_connected"] == true {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let info = ha.request(json!({"op": "info", "config": cfg})).await.unwrap();
+    assert_eq!(info["ws_connected"], true, "{info}");
+
+    // Алиасы HA и ручной псевдоним видны в контексте рядом с сущностью, дубликат убран.
+    let ctx = ha.request(json!({"op": "context", "config": cfg})).await.unwrap();
+    let ctx = ctx.as_str().unwrap();
+    assert!(ctx.contains("light.desk «Подсветка»"), "{ctx}");
+    assert!(ctx.contains("он же: desk light, стол, столик"), "{ctx}");
+
+    // Поиск находит сущность и по алиасу из Home Assistant, и по ручному псевдониму.
+    for query in ["столик", "desk light", "стол"] {
+        let res = ha
+            .request(json!({"op": "control", "config": cfg, "args": json!({"action": "search", "query": query}).to_string()}))
+            .await
+            .unwrap();
+        assert!(res.as_str().unwrap().contains("light.desk"), "{query}: {res}");
+    }
+
+    // Локальный быстрый путь тоже понимает алиас из Home Assistant.
+    for phrase in ["включи столик", "включи desk light", "включи стол"] {
+        let fast = ha.request(json!({"op": "fast", "config": cfg, "args": phrase, "room": ""})).await.unwrap();
+        assert_eq!(fast["handled"], true, "{phrase}: {fast}");
+        assert_eq!(fast["ok"], true, "{phrase}: {fast}");
+    }
+
+    ha.stop();
+    task.abort();
+}
+
+#[tokio::test]
 async fn humidifier_water_heater_security_guards_and_stop() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 

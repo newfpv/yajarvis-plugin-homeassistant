@@ -1084,6 +1084,31 @@ impl Client {
         self.area_of(&st, entity_id).map(|a| a.aliases.clone()).unwrap_or_default()
     }
 
+    /// Все голосовые имена сущности: алиасы из реестра Home Assistant и ручные псевдонимы плагина.
+    /// Источники объединяются: одинаковое имя из HA и из настроек остаётся один раз.
+    pub(crate) fn merged_aliases(&self, st: &ws::LiveState, entity_id: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if let Some(meta) = st.entity_meta.get(entity_id) {
+            out.extend(meta.aliases.iter().map(|a| a.trim().to_string()));
+        }
+        out.extend(
+            self.cfg
+                .aliases
+                .iter()
+                .filter(|a| a.entity_id == entity_id)
+                .map(|a| a.name.trim().to_string()),
+        );
+        out.retain(|a| !a.is_empty());
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    pub(crate) fn entity_aliases(&self, entity_id: &str) -> Vec<String> {
+        let st = self.ws.state.read().unwrap();
+        self.merged_aliases(&st, entity_id)
+    }
+
     pub(crate) fn resolve_area_id(&self, query: &str) -> Option<String> {
         self.ws.state.read().unwrap().resolve_area_id(query)
     }
@@ -1168,7 +1193,11 @@ impl Client {
             .collect();
 
         let mut buttons = self.device_buttons(&entities, &filtered);
-        let (area_names, script_fields): (BTreeMap<String, String>, BTreeMap<String, Vec<String>>) = {
+        let (area_names, script_fields, entity_aliases): (
+            BTreeMap<String, String>,
+            BTreeMap<String, Vec<String>>,
+            BTreeMap<String, Vec<String>>,
+        ) = {
             let st = self.ws.state.read().unwrap();
             let areas = filtered
                 .iter()
@@ -1177,7 +1206,12 @@ impl Client {
                         .map(|a| (e.entity_id.clone(), a.name.clone()))
                 })
                 .collect();
-            (areas, st.script_fields.clone())
+            let aliases = filtered
+                .iter()
+                .map(|e| (e.entity_id.clone(), self.merged_aliases(&st, &e.entity_id)))
+                .filter(|(_, list)| !list.is_empty())
+                .collect();
+            (areas, st.script_fields.clone(), aliases)
         };
 
         let mut grouped: BTreeMap<String, Vec<&Entity>> = BTreeMap::new();
@@ -1196,6 +1230,7 @@ impl Client {
         }
 
         let mut included = 0usize;
+        let mut included_ids: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
         'outer: for (area, list) in &ordered_groups {
             if !area.is_empty() {
                 let header = format!("[{area}]\n");
@@ -1217,19 +1252,32 @@ impl Client {
                         _ => String::new(),
                     }
                 };
-                let line = format!(
-                    "{} «{}»{}: {}{}\n",
+                let mut line = format!(
+                    "{} «{}»{}: {}",
                     e.entity_id,
                     e.name(),
                     extra,
-                    e.state_description(),
-                    buttons.remove(&e.entity_id).unwrap_or_default()
+                    e.state_description()
                 );
+                if let Some(aliases) = entity_aliases.get(&e.entity_id) {
+                    let name = norm(e.name());
+                    let others: Vec<&str> = aliases
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|a| norm(a) != name)
+                        .collect();
+                    if !others.is_empty() {
+                        line += &format!(" (он же: {})", others.join(", "));
+                    }
+                }
+                line += &buttons.remove(&e.entity_id).unwrap_or_default();
+                line.push('\n');
                 if included >= MAX_ENTITIES || text.len() + line.len() > MAX_BYTES {
                     break 'outer;
                 }
                 text += &line;
                 included += 1;
+                included_ids.insert(e.entity_id.as_str());
             }
         }
 
@@ -1268,11 +1316,13 @@ impl Client {
             );
         }
         if !self.cfg.aliases.is_empty() {
+            // Для сущностей из краткого списка псевдонимы уже стоят рядом с именем — здесь
+            // остаются только те, что не попали в список.
             let list: Vec<String> = self
                 .cfg
                 .aliases
                 .iter()
-                .filter(|a| !a.entity_id.is_empty())
+                .filter(|a| !a.entity_id.is_empty() && !included_ids.contains(a.entity_id.as_str()))
                 .map(|a| format!("«{}» → {}", a.name, a.entity_id))
                 .collect();
             if !list.is_empty() {

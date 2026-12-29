@@ -889,10 +889,10 @@ impl Client {
             }
             if !q_norm.is_empty() {
                 let area_name = area.map(|ar| ar.name.as_str()).unwrap_or("");
-                let alias_hit = self.cfg.aliases.iter().any(|al| {
-                    al.entity_id == e.entity_id
-                        && (norm(&al.name).contains(&q_norm)
-                            || (!q_stems.is_empty() && subset_stems(&q_stems, &stems(&al.name))))
+                let aliases = self.merged_aliases(&st, &e.entity_id);
+                let alias_hit = aliases.iter().any(|al| {
+                    norm(al).contains(&q_norm)
+                        || (!q_stems.is_empty() && subset_stems(&q_stems, &stems(al)))
                 });
                 // «Поворот вправо» сам по себе безымянный: ищем и по устройству, которому он принадлежит.
                 let device = st.device_name(&e.entity_id);
@@ -909,9 +909,14 @@ impl Client {
                             || (!area_name.is_empty()
                                 && subset_stems(&q_stems, &stems(area_name)))));
                 if !alias_hit && !text_hit {
-                    let names = self.cfg.aliases.iter().filter(|al| al.entity_id == e.entity_id).map(|al| al.name.as_str());
+                    let names = self.merged_aliases(&st, &e.entity_id);
                     let rooms = area.iter().flat_map(|ar| ar.aliases.iter().map(String::as_str));
-                    let words: Vec<&str> = names.chain(rooms).chain([area_name, device, e.name(), kind_words(e)]).collect();
+                    let words: Vec<&str> = names
+                        .iter()
+                        .map(String::as_str)
+                        .chain(rooms)
+                        .chain([area_name, device, e.name(), kind_words(e)])
+                        .collect();
                     if !subset_stems(&q_stems, &stems(&words.join(" "))) {
                         continue;
                     }

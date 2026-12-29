@@ -72,9 +72,10 @@ fn pick_entities<'a>(
             let mut alias_hits: Vec<&Entity> = Vec::new();
             let mut seen = std::collections::BTreeSet::new();
             for e in &candidates {
-                let hit = client.cfg.aliases.iter().any(|alias| {
-                    alias.entity_id == e.entity_id && stems_equal(&stems(&alias.name), &full_q)
-                });
+                let hit = client
+                    .entity_aliases(&e.entity_id)
+                    .iter()
+                    .any(|alias| stems_equal(&stems(alias), &full_q));
                 if hit && seen.insert(e.entity_id.as_str()) {
                     alias_hits.push(*e);
                 }
@@ -105,15 +106,13 @@ fn pick_entities<'a>(
             let mut exact = vec![];
             let mut partial = vec![];
             for e in &candidates {
-                // Custom aliases match first
-                for alias in &client.cfg.aliases {
-                    if alias.entity_id == e.entity_id {
-                        let a_stems = stems(&alias.name);
-                        if a_stems == q {
-                            exact.push(*e);
-                        } else if subset_stems(&q, &a_stems) {
-                            partial.push(*e);
-                        }
+                // Алиасы HA и ручные псевдонимы совпадают первыми
+                for alias in client.entity_aliases(&e.entity_id) {
+                    let a_stems = stems(&alias);
+                    if a_stems == q {
+                        exact.push(*e);
+                    } else if subset_stems(&q, &a_stems) {
+                        partial.push(*e);
                     }
                 }
                 let ns = stems(e.name());
@@ -306,23 +305,12 @@ impl Client {
         // Проверка прямого совпадения со сценой / скриптом, псевдонимом или фразой-активатором автоматизации
         let bare_text = bare(text);
         let norm_text = norm(text);
-        if let Some(alias) = self.cfg.aliases.iter().find(|a| {
-            !norm(&a.name).is_empty()
-                && norm(&a.name) == bare_text
-                && a.entity_id.split('.').next().is_some_and(|d| matches!(d, "scene" | "script"))
-        }) && entities.iter().any(|e| e.entity_id == alias.entity_id && !self.is_excluded(e))
-        {
-            let answer = self
-                .control(json!({"entity_id": alias.entity_id, "action": "turn_on"}))
-                .await;
-            let ok = !answer_is_error(&answer);
-            return json!({"handled": true, "ok": ok, "silent": ok, "answer": answer});
-        }
         if let Some(scene) = entities.iter().find(|e| {
             matches!(e.domain(), "scene" | "script")
                 && !self.is_excluded(e)
-                && !norm(e.name()).is_empty()
-                && norm(e.name()) == bare_text
+                && !bare_text.is_empty()
+                && (norm(e.name()) == bare_text
+                    || self.entity_aliases(&e.entity_id).iter().any(|a| norm(a) == bare_text))
         }) {
             let answer = self
                 .control(json!({"entity_id": scene.entity_id, "action": "turn_on"}))
@@ -595,7 +583,7 @@ impl Client {
                     let aliased: Vec<&Entity> = picked
                         .iter()
                         .copied()
-                        .filter(|e| self.cfg.aliases.iter().any(|a| a.entity_id == e.entity_id && norm(&a.name) == q_norm))
+                        .filter(|e| self.entity_aliases(&e.entity_id).iter().any(|a| norm(a) == q_norm))
                         .collect();
                     if aliased.len() == 1 {
                         picked = aliased;
