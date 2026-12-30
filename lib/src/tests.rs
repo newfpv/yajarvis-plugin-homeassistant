@@ -263,7 +263,8 @@ async fn services_handler(h: HeaderMap) -> Response {
         "services": {
             "clean_one": {
                 "fields": {"room_id": {"description": "Room ID"}}
-            }
+            },
+            "clean_bedroom": {"fields": {"room": {}, "rooms": {}}}
         }
     }]))
     .into_response()
@@ -540,6 +541,76 @@ async fn room_script_rejections_are_not_pending() {
 }
 
 #[tokio::test]
+async fn batch_groups_rooms_per_robot_and_checks_each_result() {
+    let server = server(vec![
+        entity("vacuum.mijia_5", "docked"), entity("script.clean_bedroom", "off"),
+        entity("vacuum.other", "docked"), entity("script.declined", "off"),
+        entity("sensor.result", "unknown"),
+    ]).await;
+    let room = |name: &str, segments: Value, other: bool| Room {
+        name: name.into(),
+        vacuum: if other { "vacuum.other" } else { "vacuum.mijia_5" }.into(),
+        entity: if other { "script.declined" } else { "script.clean_bedroom" }.into(),
+        result_entity: if other { "sensor.result" } else { "" }.into(),
+        service_data: json!({"segments":segments, "repeat":2}),
+        ..Default::default()
+    };
+    let rooms = vec![
+        room("Кухня", json!([7,4]), false), room("Зал", json!([4]), false),
+        room("Спальня", json!([1]), false), room("Кухня", json!([3]), true),
+        room("Зал", json!([5]), true),
+    ];
+    let args = json!({"action":"batch","actions":[
+        {"action":"clean_room","entity_id":"vacuum.mijia_5","room":"Кухня"},
+        {"action":"clean_room","entity_id":"vacuum.other","room":"Зал"},
+        {"action":"clean_room","entity_id":"vacuum.mijia_5","rooms":["Зал","Кухня"]},
+        {"action":"clean_room","entity_id":"vacuum.other","room":"Кухня"},
+        {"action":"clean_room","room":"Спальня"}
+    ]});
+    let ha = HomeAssistant::new().unwrap();
+    let reply = ha.request(params(&server, "control", json!(args.to_string()), rooms)).await.unwrap();
+    let posts = server.state.posts.lock().unwrap();
+    assert_eq!(posts.len(), 2, "{posts:?}");
+    for (script, segments) in [("script.clean_bedroom", vec![7,4,1]), ("script.declined", vec![5,3])] {
+        let data = json!({"entity_id":script,"variables":{"segments":segments,"repeat":2}});
+        assert!(posts.contains(&("script/turn_on".into(), data)), "{posts:?}");
+    }
+    let text = reply.as_str().unwrap();
+    assert_eq!(text.matches("начал уборку").count(), 1, "{text}");
+    assert!(text.contains("код 9"), "{text}");
+}
+
+#[tokio::test]
+async fn multiple_rooms_require_a_compatible_script_and_never_retry() {
+    let server = server(vec![
+        entity("vacuum.mijia_5", "docked"), entity("script.clean_bedroom", "off"),
+        entity("script.clean_one", "off"), entity("script.rejected", "off"),
+    ]).await;
+    let ha = HomeAssistant::new().unwrap();
+    let args = json!(r#"{"action":"clean_room","rooms":["Спальня","Кухня"]}"#);
+    server.state.ack.store(false, Ordering::Relaxed);
+    for (script, first, second, expected, count) in [
+        ("script.clean_one", json!({"room_id":4}), json!({"room_id":7}), "не поддерживает", 0),
+        ("script.clean_bedroom", json!({"segments":[4],"repeat":1}), json!({"segments":[7],"repeat":2}), "не поддерживает", 0),
+        ("script.rejected", json!({"segments":[4]}), json!({"segments":[7]}), "400", 1),
+        ("script.clean_bedroom", json!({"room":"bed"}), json!({"room":"kitchen"}), "пока не подтверждено", 1),
+    ] {
+        let room = |name: &str, service_data| Room {
+            name: name.into(), entity: script.into(), service_data, ..bedroom()
+        };
+        let rooms = vec![room("Спальня", first), room("Кухня", second)];
+        let reply = ha.request(params(&server, "control", args.clone(), rooms)).await.unwrap();
+        let mut posts = server.state.posts.lock().unwrap();
+        assert_eq!(posts.len(), count, "{posts:?}");
+        assert!(reply.as_str().unwrap().contains(expected), "{reply}");
+        if script == "script.clean_bedroom" && count == 1 {
+            assert_eq!(posts[0].1["variables"], json!({"rooms":["bed","kitchen"]}));
+        }
+        posts.clear();
+    }
+}
+
+#[tokio::test]
 async fn successful_http_without_robot_state_change_does_not_confirm_a_start() {
     let server = server(vec![entity("vacuum.mijia_5", "docked")]).await;
     server.state.ack.store(false, Ordering::Relaxed);
@@ -700,6 +771,25 @@ async fn dreame_rooms_are_found_saved_and_cleaned_by_number() {
     assert_eq!(&*server.state.posts.lock().unwrap(), &[
         ("dreame_vacuum/vacuum_clean_segment".into(), json!({"entity_id":"vacuum.matrix","segments":[7]})),
         ("dreame_vacuum/vacuum_clean_segment".into(), json!({"entity_id":"vacuum.matrix","segments":[7, 4]})),
+    ]);
+}
+
+#[tokio::test]
+async fn batch_combines_dreame_rooms_from_the_current_map_without_repeating_aliases() {
+    let server = server(vec![dreame()]).await;
+    let ha = HomeAssistant::new().unwrap();
+    let rooms = dreame_rooms(&ha, &server).await;
+    server.state.entities.lock().unwrap()[0].attributes["rooms"]["Дом"][0]["id"] = json!(7);
+    let args = json!({"action":"batch","actions":[
+        {"action":"clean_room","entity_id":"vacuum.matrix","room":"Зал"},
+        {"action":"start","entity_id":"vacuum.matrix","room":"Кухня"},
+        {"action":"clean_room","room":"Гостиная"},
+        {"action":"clean_room","room":"Балкон"}
+    ]});
+    let reply = ha.request(params(&server, "control", json!(args.to_string()), rooms)).await.unwrap();
+    assert!(reply.as_str().unwrap().contains("ещё не настроена"), "{reply}");
+    assert_eq!(&*server.state.posts.lock().unwrap(), &[
+        ("dreame_vacuum/vacuum_clean_segment".into(), json!({"entity_id":"vacuum.matrix","segments":[4,7]})),
     ]);
 }
 

@@ -147,6 +147,7 @@ impl Client {
             "render_template" => return self.action_render_template(get("template")).await,
             "call_service" => return self.action_call_service(a).await,
             "batch" => return Box::pin(self.action_batch(a)).await,
+            "clean_room" => return Ok(Box::pin(self.run_actions(&[args])).await.join("\n")),
             _ => {}
         }
 
@@ -188,10 +189,6 @@ impl Client {
         let ws_ready = self.ws.state.read().unwrap().connected;
         let entities = self.catalog(action != "status" && !ws_ready).await?;
         let find = |id: &str| entities.iter().find(|e| e.entity_id == id);
-
-        if action == "clean_room" {
-            return self.action_clean_room(a, &entities).await;
-        }
 
         if action == "status" {
             let e = find(&entity).ok_or("Устройство Home Assistant не найдено.")?;
@@ -551,14 +548,8 @@ impl Client {
         Ok(format!("{name}: команда {cmd} выполнена."))
     }
 
-    async fn action_clean_room(
-        &self,
-        a: &serde_json::Map<String, Value>,
-        entities: &[Entity],
-    ) -> Result<String, String> {
+    fn resolve_rooms(&self, a: &serde_json::Map<String, Value>) -> Result<Vec<(&Room, String)>, String> {
         let entity_filter = a.get("entity_id").and_then(Value::as_str).unwrap_or("").trim();
-        let find = |id: &str| entities.iter().find(|e| e.entity_id == id);
-
         let mut room_queries: Vec<String> = a
             .get("rooms")
             .and_then(Value::as_array)
@@ -599,14 +590,14 @@ impl Client {
             }
         }
 
-        let mut resolved: Vec<&Room> = Vec::with_capacity(room_queries.len());
-        for rq in &room_queries {
+        let mut resolved = Vec::with_capacity(room_queries.len());
+        for rq in room_queries {
             let matches: Vec<&Room> = self
                 .cfg
                 .rooms
                 .iter()
                 .filter(|r| {
-                    binding_name(r, rq) && (entity_filter.is_empty() || r.vacuum == entity_filter)
+                    binding_name(r, &rq) && (entity_filter.is_empty() || r.vacuum == entity_filter)
                 })
                 .collect();
             if matches.is_empty() {
@@ -617,15 +608,37 @@ impl Client {
             if matches.len() != 1 {
                 return Err("Для этой комнаты несколько пылесосов. Уточни устройство.".into());
             }
-            if !resolved.iter().any(|existing| existing.name == matches[0].name) {
-                resolved.push(matches[0]);
+            resolved.push((matches[0], rq));
+        }
+        Ok(resolved)
+    }
+
+    async fn action_clean_room(
+        &self,
+        resolved: &[&Room],
+        first_query: &str,
+    ) -> Result<String, String> {
+        let r = resolved[0];
+        for id in [&r.vacuum, &r.entity] {
+            if !id.is_empty() && self.is_entity_excluded(id) {
+                return Err(format!("Сущность {id} исключена из доступа."));
             }
+        }
+        let ws_ready = self.ws.state.read().unwrap().connected;
+        let entities = self.catalog(!ws_ready).await?;
+        let find = |id: &str| entities.iter().find(|e| e.entity_id == id);
+        let multiple = resolved.len() > 1;
+        if multiple && resolved.iter().any(|other| other.entity != r.entity || other.result_entity != r.result_entity) {
+            return Err("Для уборки нескольких комнат нужен один совместимый сценарий или действие пылесоса.".into());
         }
 
         // A service response alone does not confirm that the robot started.
-        if resolved.len() == 1 {
-            let r = resolved[0];
-            let room_label = &room_queries[0];
+        if !multiple || r.entity.starts_with("script.") {
+            let room_label = if multiple {
+                resolved.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", ")
+            } else {
+                first_query.to_owned()
+            };
             let result_entity = r.result_entity.clone();
             let result_vacuum = r.vacuum.as_str();
             let was_cleaning = find(result_vacuum).is_some_and(|e| e.state == "cleaning");
@@ -656,7 +669,11 @@ impl Client {
             let mut data = json!({"entity_id": target_entity});
             let service = match domain {
                 "script" => {
-                    if let Some(vars) = r.service_data.as_object()
+                    if multiple {
+                        data["variables"] = self.room_script_variables(resolved).await.ok_or_else(|| format!(
+                            "Сценарий не поддерживает совместную уборку комнат «{room_label}». Нужен общий массив segments или rooms."
+                        ))?;
+                    } else if let Some(vars) = r.service_data.as_object()
                         && !vars.is_empty()
                     {
                         data["variables"] = Value::Object(vars.clone());
@@ -687,6 +704,7 @@ impl Client {
                     );
                 }
             };
+            let target = if multiple { format!("комнат «{room_label}»") } else { format!("комнаты «{room_label}»") };
             let requested = jiff::Timestamp::now();
             self.service(if domain == "vacuum" { "dreame_vacuum" } else { domain }, service, data)
                 .await
@@ -704,11 +722,11 @@ impl Client {
                             if let Some(code) = ack["code"].as_i64() {
                                 return if code == 0 {
                                     Ok(format!(
-                                        "Пылесос подтвердил команду уборки комнаты «{room_label}»."
+                                        "Пылесос подтвердил команду уборки {target}."
                                     ))
                                 } else {
                                     Err(format!(
-                                        "Пылесос отклонил уборку комнаты «{room_label}», код {code}."
+                                        "Пылесос отклонил уборку {target}, код {code}."
                                     ))
                                 };
                             }
@@ -719,6 +737,9 @@ impl Client {
                             && let Ok(robot) = self.state(result_vacuum).await
                             && robot.state == "cleaning" && robot.newer_than(requested)
                         {
+                            if multiple {
+                                return Ok(format!("Пылесос начал уборку. Запрошены комнаты «{room_label}»."));
+                            }
                             return Ok(format!("Пылесос начал уборку. Выбрана комната «{room_label}»."));
                         }
                         tokio::time::sleep(Duration::from_millis(400)).await;
@@ -733,22 +754,19 @@ impl Client {
             // be preparing, so a timeout is not a reason to send the command again.
             if domain == "script" {
                 return Ok(format!(
-                    "Home Assistant принял команду уборки комнаты «{room_label}». Начало уборки пока не подтверждено. Проверь статус пылесоса чуть позже."
+                    "Home Assistant принял команду уборки {target}. Начало уборки пока не подтверждено. Проверь статус пылесоса чуть позже."
                 ));
             }
             return Err(format!(
-                "Не удалось подтвердить уборку комнаты «{room_label}». Home Assistant принял команду, но подтверждения от пылесоса нет."
+                "Не удалось подтвердить уборку {target}. Home Assistant принял команду, но подтверждения от пылесоса нет."
             ));
         }
 
         // Multiple rooms
-        let all_same_xiaomi = resolved
-            .iter()
-            .all(|r| r.entity == resolved[0].entity && matches!(r.entity.split('.').next(), Some("notify" | "text" | "vacuum")));
-        let dreame = resolved[0].entity.starts_with("vacuum.");
-        if all_same_xiaomi {
+        let dreame = r.entity.starts_with("vacuum.");
+        if matches!(r.entity.split('.').next(), Some("notify" | "text" | "vacuum")) {
             let mut combined_ids = Vec::new();
-            for r in &resolved {
+            for r in resolved {
                 let mut id = r.room_ids.clone();
                 if !r.info_entity.is_empty()
                     && let Some(map) = find(&r.info_entity).and_then(rooms::parse_rooms)
@@ -757,15 +775,19 @@ impl Client {
                     id = match &mr.id {
                         Value::String(s) => s.clone(),
                         Value::Number(n) => n.to_string(),
-                        _ => id,
+                        _ => return Err("Неверный номер комнаты на карте пылесоса.".into()),
                     };
-                } else if dreame {
+                } else if dreame || !r.info_entity.is_empty() {
                     return Err("Комната на карте пылесоса изменилась. Обнови список комнат в подключении Home Assistant.".into());
                 }
                 if id.is_empty() {
                     return Err("У одной из комнат не указан номер зоны на карте пылесоса.".into());
                 }
-                combined_ids.push(id);
+                for segment in id.split(',').map(str::trim) {
+                    if !combined_ids.iter().any(|s| s == segment) {
+                        combined_ids.push(segment.to_owned());
+                    }
+                }
             }
             let target_entity = &resolved[0].entity;
             let domain = target_entity.split('.').next().unwrap_or("");
@@ -792,27 +814,57 @@ impl Client {
             ));
         }
 
-        for r in &resolved {
-            let domain = r.entity.split('.').next().unwrap_or("");
-            if domain != "script" {
-                return Err("Несовместимые типы действий уборки для выбранных комнат.".into());
-            }
-            let mut data = json!({"entity_id": r.entity});
-            if let Some(vars) = r.service_data.as_object()
-                && !vars.is_empty()
-            {
-                data["variables"] = Value::Object(vars.clone());
-            }
-            self.service("script", "turn_on", data)
-                .await
-                .map_err(|e| format!("Команда не выполнена: {e}"))?;
+        Err("Несовместимые типы действий уборки для выбранных комнат.".into())
+    }
+
+    async fn room_script_variables(&self, rooms: &[&Room]) -> Option<Value> {
+        let first = rooms[0];
+        let mut vars = first.service_data.as_object()?.clone();
+        let mut keys = ["segments", "rooms", "room_id", "room"].into_iter().filter(|k| vars.contains_key(*k));
+        let key = keys.next()?;
+        if keys.next().is_some() {
+            return None;
         }
-        self.cache.lock().unwrap().fetched = None;
-        let names: Vec<&str> = resolved.iter().map(|r| r.name.as_str()).collect();
-        Ok(format!(
-            "Команда для комнат «{}» передана в Home Assistant. Начало уборки не подтверждено.",
-            names.join(", ")
-        ))
+        vars.remove(key);
+        let output = match key {
+            "room_id" => "segments",
+            "room" => "rooms",
+            _ => key,
+        };
+        // Only promote a scalar if the script advertises the corresponding list field.
+        if output != key {
+            let base = validate_url(&self.cfg.url).ok()?;
+            let fields = tokio::time::timeout(
+                Duration::from_millis(800),
+                ws::fetch_script_fields(&base, &self.cfg.token, &self.http),
+            ).await.ok()??;
+            if !fields.get(&first.entity)?.iter().any(|k| k == output) {
+                return None;
+            }
+        }
+        let mut values = Vec::new();
+        for room in rooms {
+            let mut data = room.service_data.as_object()?.clone();
+            let value = data.remove(key)?;
+            if data != vars {
+                return None;
+            }
+            let items = if key == output {
+                value.as_array().filter(|a| !a.is_empty())?.as_slice()
+            } else {
+                std::slice::from_ref(&value)
+            };
+            for item in items {
+                if !(item.is_u64() || output == "rooms" && item.as_str().is_some_and(|s| !s.trim().is_empty())) {
+                    return None;
+                }
+                if !values.contains(item) {
+                    values.push(item.clone());
+                }
+            }
+        }
+        vars.insert(output.into(), Value::Array(values));
+        Some(Value::Object(vars))
     }
 
     /// «Свет в комнате» по нашему пониманию света: настенные клавиши без комнаты в HA,
@@ -1233,13 +1285,58 @@ impl Client {
                 return Err("Вложенный batch не поддерживается.".into());
             }
         }
-        let futs = items.iter().map(|item| self.control(item.clone()));
-        let results: Vec<String> = futures_util::future::join_all(futs)
+        let results: Vec<String> = self.run_actions(items)
             .await
             .into_iter()
             .enumerate()
             .map(|(idx, res)| format!("{}. {res}", idx + 1))
             .collect();
         Ok(clip_str(&results.join("\n"), 3000))
+    }
+
+    async fn run_actions(&self, items: &[Value]) -> Vec<String> {
+        enum Action<'a> {
+            Other(Value),
+            Clean(String, Vec<&'a Room>),
+            Error(String),
+        }
+        let mut actions = Vec::new();
+        for mut item in items.iter().cloned() {
+            if let Err(e) = normalize_vacuum_start(&mut item) {
+                actions.push(Action::Error(e));
+                continue;
+            }
+            if item["action"].as_str().map(str::trim) != Some("clean_room") {
+                actions.push(Action::Other(item));
+                continue;
+            }
+            let rooms = match self.resolve_rooms(item.as_object().unwrap()) {
+                Ok(rooms) => rooms,
+                Err(e) => {
+                    actions.push(Action::Error(e));
+                    continue;
+                }
+            };
+            for (room, query) in rooms {
+                let group = actions.iter_mut().find(|action| {
+                    matches!(action, Action::Clean(_, g) if g[0].vacuum == room.vacuum
+                        && (!room.vacuum.is_empty() || g[0].entity == room.entity))
+                });
+                if let Some(Action::Clean(_, group)) = group {
+                    if !group.contains(&room) {
+                        group.push(room);
+                    }
+                } else {
+                    actions.push(Action::Clean(query, vec![room]));
+                }
+            }
+        }
+        futures_util::future::join_all(actions.into_iter().map(|action| async move {
+            match action {
+                Action::Other(item) => self.control(item).await,
+                Action::Clean(query, group) => self.action_clean_room(&group, &query).await.unwrap_or_else(|e| e),
+                Action::Error(e) => e,
+            }
+        })).await
     }
 }
