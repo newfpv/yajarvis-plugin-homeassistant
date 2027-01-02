@@ -28,6 +28,29 @@ pub(crate) struct EntityMeta {
     pub disabled_by: Option<String>,
     /// «config» или «diagnostic»: настройка или служебный датчик устройства, а не само устройство.
     pub entity_category: Option<String>,
+    /// Точность отображения датчика из реестра HA (`options.sensor.display_precision` или `suggested_display_precision`).
+    #[serde(skip_deserializing)]
+    pub display_precision: Option<u8>,
+}
+
+fn parse_precision(v: Option<&Value>) -> Option<u8> {
+    v.and_then(Value::as_u64).and_then(|n| u8::try_from(n).ok())
+}
+
+pub(crate) fn extract_display_precision(entity_id: &str, row: &Value) -> Option<u8> {
+    if !entity_id.starts_with("sensor.") {
+        return None;
+    }
+    let sensor_opts = row.get("options").and_then(|o| o.get("sensor"));
+    if let Some(p) = parse_precision(sensor_opts.and_then(|s| s.get("display_precision"))) {
+        return Some(p);
+    }
+    if let Some(p) = parse_precision(sensor_opts.and_then(|s| s.get("suggested_display_precision"))) {
+        return Some(p);
+    }
+    // Совместимость со старыми версиями HA, где suggested_display_precision хранился в sensor.private.
+    let private_opts = row.get("options").and_then(|o| o.get("sensor.private"));
+    parse_precision(private_opts.and_then(|s| s.get("suggested_display_precision")))
 }
 
 /// Устройство из реестра HA: у Zigbee это один физический прибор (по IEEE-адресу), у Wi-Fi —
@@ -116,6 +139,10 @@ impl LiveState {
             }
         }
         out
+    }
+
+    pub fn display_precision(&self, entity_id: &str) -> Option<u8> {
+        self.entity_meta.get(entity_id).and_then(|m| m.display_precision)
     }
 }
 
@@ -616,13 +643,21 @@ async fn sync_once(
 }
 
 fn apply_entity_registry(state: &Arc<RwLock<LiveState>>, val: Value) {
-    let Ok(rows) = serde_json::from_value::<Vec<EntityMeta>>(val) else {
+    let Value::Array(rows) = val else {
         return;
     };
     let mut st = state.write().unwrap();
     st.entity_meta.clear();
-    for m in rows {
+    for row in rows {
+        let display_precision = row
+            .get("entity_id")
+            .and_then(Value::as_str)
+            .and_then(|id| extract_display_precision(id, &row));
+        let Ok(mut m) = serde_json::from_value::<EntityMeta>(row) else {
+            continue;
+        };
         if !m.entity_id.is_empty() {
+            m.display_precision = display_precision;
             st.entity_meta.insert(m.entity_id.clone(), m);
         }
     }

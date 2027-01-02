@@ -2512,3 +2512,186 @@ async fn voice_control_never_reaches_hidden_devices() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     task.abort();
 }
+
+#[test]
+fn extract_display_precision_handles_explicit_suggested_legacy_and_invalid() {
+    let cases = [
+        ("sensor.temp", json!({"options": {"sensor": {"display_precision": 0}}}), Some(0)),
+        ("sensor.temp", json!({"options": {"sensor": {"display_precision": 1, "suggested_display_precision": 0}}}), Some(1)),
+        ("sensor.temp", json!({"options": {"sensor": {"display_precision": null, "suggested_display_precision": 0}}}), Some(0)),
+        ("sensor.temp", json!({"options": {"sensor": {"suggested_display_precision": 0}}}), Some(0)),
+        ("sensor.temp", json!({"options": {"sensor.private": {"suggested_display_precision": 0}}}), Some(0)),
+        ("sensor.temp", json!({"options": {"sensor": {"display_precision": "0"}}}), None),
+        ("sensor.temp", json!({"options": {"sensor": {"display_precision": -1}}}), None),
+        ("sensor.temp", json!({}), None),
+        ("light.lamp", json!({"options": {"sensor": {"display_precision": 0}}}), None),
+    ];
+    for (id, row, expected) in cases {
+        assert_eq!(ws::extract_display_precision(id, &row), expected, "{id} {row}");
+    }
+}
+
+#[tokio::test]
+async fn display_precision_zero_applies_to_panel_context_and_voice_queries() {
+    let states = json!([
+        {"entity_id": "sensor.temp", "state": "21.6", "attributes": {"friendly_name": "Температура", "device_class": "temperature", "unit_of_measurement": "°C"}},
+        {"entity_id": "sensor.hum", "state": "48.7", "attributes": {"friendly_name": "Влажность", "device_class": "humidity", "unit_of_measurement": "%"}},
+        {"entity_id": "sensor.precise", "state": "21.6", "attributes": {"friendly_name": "Точный датчик", "device_class": "temperature", "unit_of_measurement": "°C"}},
+        {"entity_id": "sensor.plain", "state": "21.6", "attributes": {"friendly_name": "Обычный датчик", "device_class": "temperature", "unit_of_measurement": "°C"}},
+        {"entity_id": "sensor.neg", "state": "-21.5", "attributes": {"friendly_name": "Мороз"}}
+    ]);
+    let temp_precision = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let (tx, _) = tokio::sync::broadcast::channel::<String>(8);
+    let tx_ws = tx.clone();
+    let ws_states = states.clone();
+    let states_by_id = states.clone();
+    let ws_prec = temp_precision.clone();
+
+    let app = Router::new()
+        .route("/api/states", get(move || {
+            let s = states.clone();
+            async move { Json(s) }
+        }))
+        .route("/api/states/{id}", get(move |Path(id): Path<String>| {
+            let s = states_by_id.clone();
+            async move {
+                match s.as_array().unwrap().iter().find(|e| e["entity_id"] == id).cloned() {
+                    Some(e) => Json(e).into_response(),
+                    None => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        }))
+        .route("/api/websocket", get(move |upgrade: WebSocketUpgrade| {
+            let mut rx = tx_ws.subscribe();
+            let ws_states = ws_states.clone();
+            let ws_prec = ws_prec.clone();
+            async move {
+                upgrade.on_upgrade(move |mut ws: WebSocket| async move {
+                    ws.send(Message::Text(json!({"type": "auth_required"}).to_string().into())).await.unwrap();
+                    let _ = ws.recv().await;
+                    ws.send(Message::Text(json!({"type": "auth_ok"}).to_string().into())).await.unwrap();
+                    loop {
+                        tokio::select! {
+                            msg = ws.recv() => {
+                                let Some(Ok(Message::Text(txt))) = msg else { break };
+                                let v: Value = serde_json::from_str(&txt).unwrap();
+                                let id = v["id"].clone();
+                                let reply = match v["type"].as_str().unwrap_or("") {
+                                    "config/entity_registry/list" => json!([
+                                        {"entity_id": "sensor.temp", "options": {"sensor": {"display_precision": ws_prec.load(Ordering::SeqCst)}}},
+                                        {"entity_id": "sensor.hum", "options": {"sensor": {"display_precision": null, "suggested_display_precision": 0}}},
+                                        {"entity_id": "sensor.precise", "options": {"sensor": {"display_precision": 1, "suggested_display_precision": 0}}},
+                                        {"entity_id": "sensor.plain"},
+                                        {"entity_id": "sensor.neg", "options": {"sensor": {"display_precision": 0}}}
+                                    ]),
+                                    "config/area_registry/list" => json!([]),
+                                    "config/device_registry/list" => json!([]),
+                                    "get_states" => ws_states.clone(),
+                                    _ => Value::Null,
+                                };
+                                if ws.send(Message::Text(json!({"id": id, "type": "result", "success": true, "result": reply}).to_string().into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            ev = rx.recv() => {
+                                if let Ok(msg) = ev
+                                    && ws.send(Message::Text(msg.into())).await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                })
+            }
+        }));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+
+    let ha = HomeAssistant::new().unwrap();
+    let cfg = json!({"url": url, "token": "precision-test"});
+    let mut live = false;
+    for _ in 0..60 {
+        live = ha.request(json!({"op": "info", "config": cfg})).await.unwrap()["ws_connected"] == true;
+        if live {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(live);
+
+    let panel = ha.request(json!({"op": "panel", "config": cfg})).await.unwrap();
+    let card = |id: &str| panel["entities"].as_array().unwrap().iter().find(|c| c["entity_id"] == id).unwrap().clone();
+    assert_eq!(card("sensor.temp")["display_precision"], 0);
+    assert_eq!(card("sensor.temp")["round"], false);
+    assert_eq!(card("sensor.temp")["state"], "21.6");
+    assert_eq!(card("sensor.hum")["display_precision"], 0);
+    assert_eq!(card("sensor.hum")["round"], false);
+    assert_eq!(card("sensor.precise")["display_precision"], 1);
+    assert!(card("sensor.plain")["display_precision"].is_null());
+    assert_eq!(card("sensor.neg")["display_precision"], 0);
+
+    let ctx = ha.request(json!({"op": "context", "config": cfg})).await.unwrap();
+    let ctx_s = ctx.as_str().unwrap();
+    assert!(ctx_s.contains("«Температура»: 22 °C"), "{ctx_s}");
+    assert!(ctx_s.contains("«Влажность»: 49 %"), "{ctx_s}");
+    assert!(ctx_s.contains("«Точный датчик»: 21.6 °C"), "{ctx_s}");
+    assert!(ctx_s.contains("«Обычный датчик»: 21.6 °C"), "{ctx_s}");
+
+    let gres = ha
+        .request(json!({"op": "control", "config": cfg, "args": r#"{"action":"get_state","entity_id":"sensor.temp"}"#}))
+        .await
+        .unwrap();
+    let gs = gres.as_str().unwrap();
+    assert!(gs.contains(": 22 °C"), "{gs}");
+    assert!(!gs.contains("_jarvis_round"), "{gs}");
+
+    let status = ha
+        .request(json!({"op": "control", "config": cfg, "args": r#"{"action":"status","entity_id":"sensor.temp"}"#}))
+        .await
+        .unwrap();
+    assert_eq!(status.as_str().unwrap(), "Температура: 22 °C.");
+
+    let neg_status = ha
+        .request(json!({"op": "control", "config": cfg, "args": r#"{"action":"status","entity_id":"sensor.neg"}"#}))
+        .await
+        .unwrap();
+    assert_eq!(neg_status.as_str().unwrap(), "Мороз: -22.");
+
+    let search = ha
+        .request(json!({"op": "control", "config": cfg, "args": r#"{"action":"search","query":"Температура"}"#}))
+        .await
+        .unwrap();
+    assert!(search.as_str().unwrap().contains(": 22 °C"), "{search}");
+
+    // Обновление точности в реестре сущностей HA подхватывается без перезапуска.
+    temp_precision.store(1, Ordering::SeqCst);
+    let _ = tx.send(json!({
+        "type": "event",
+        "event": {"event_type": "entity_registry_updated"}
+    }).to_string());
+    let mut updated = false;
+    for _ in 0..60 {
+        let panel = ha.request(json!({"op": "panel", "config": cfg})).await.unwrap();
+        let prec = panel["entities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["entity_id"] == "sensor.temp")
+            .unwrap()["display_precision"]
+            .as_u64();
+        if prec == Some(1) {
+            updated = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(updated, "display_precision update not received");
+    let ctx_after = ha.request(json!({"op": "context", "config": cfg})).await.unwrap();
+    assert!(ctx_after.as_str().unwrap().contains("«Температура»: 21.6 °C"), "{ctx_after}");
+
+    ha.stop();
+    task.abort();
+}

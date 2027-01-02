@@ -947,17 +947,29 @@ impl Client {
 
     pub(crate) async fn catalog(&self, force: bool) -> Result<Vec<Entity>, String> {
         if !force {
-            {
+            let ws_entities = {
                 let ws_st = self.ws.state.read().unwrap();
                 if ws_st.connected && !ws_st.entities.is_empty() {
-                    return Ok(self.with_overrides(ws_st.entities.values().cloned().collect()));
+                    Some(ws_st.entities.values().cloned().collect::<Vec<_>>())
+                } else {
+                    None
                 }
+            };
+            if let Some(entities) = ws_entities {
+                return Ok(self.with_overrides(entities));
             }
-            let c = self.cache.lock().unwrap();
-            if c.fetched
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(30))
-            {
-                return Ok(self.with_overrides(c.entities.clone()));
+            let cached = {
+                let c = self.cache.lock().unwrap();
+                if c.fetched
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(30))
+                {
+                    Some(c.entities.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(entities) = cached {
+                return Ok(self.with_overrides(entities));
             }
         }
         let result = self
@@ -1004,33 +1016,46 @@ impl Client {
                 .await?,
         )
         .map_err(|_| "Неверное состояние устройства".to_string())?;
-        self.apply_override(&mut e);
+        let precision = self.ws.state.read().unwrap().display_precision(&e.entity_id);
+        self.apply_override_with_precision(&mut e, precision);
         Ok(e)
     }
 
-    /// Имя и тип из настроек устройства. Исходное имя HA остаётся в `_ha_name` для панели.
-    fn apply_override(&self, e: &mut Entity) {
-        let Some(o) = self.cfg.devices.get(&e.entity_id) else { return };
+    /// Имя, тип и округление из настроек устройства и точности отображения HA.
+    /// Исходное имя HA остаётся в `_ha_name` для панели.
+    fn apply_override_with_precision(&self, e: &mut Entity, display_precision: Option<u8>) {
+        let o = self.cfg.devices.get(&e.entity_id);
+        let auto_round = e.domain() == "sensor" && display_precision == Some(0);
+        if o.is_none() && !auto_round {
+            return;
+        }
         if !e.attributes.is_object() {
             e.attributes = json!({});
         }
-        if !o.name.is_empty() {
-            let original = e.attributes["friendly_name"].clone();
-            e.attributes["_ha_name"] = original;
-            e.attributes["friendly_name"] = json!(o.name);
+        if let Some(o) = o {
+            if !o.name.is_empty() {
+                let original = e.attributes["friendly_name"].clone();
+                e.attributes["_ha_name"] = original;
+                e.attributes["friendly_name"] = json!(o.name);
+            }
+            if !o.kind.is_empty() {
+                e.attributes["_jarvis_kind"] = json!(o.kind);
+            }
+            if o.round {
+                e.attributes["_jarvis_round"] = json!(true);
+            }
         }
-        if !o.kind.is_empty() {
-            e.attributes["_jarvis_kind"] = json!(o.kind);
-        }
-        if o.round {
+        if auto_round {
             e.attributes["_jarvis_round"] = json!(true);
         }
     }
 
     fn with_overrides(&self, mut entities: Vec<Entity>) -> Vec<Entity> {
-        if !self.cfg.devices.is_empty() {
+        let st = self.ws.state.read().unwrap();
+        let has_zero_precision = st.entity_meta.values().any(|m| m.display_precision == Some(0));
+        if !self.cfg.devices.is_empty() || has_zero_precision {
             for e in &mut entities {
-                self.apply_override(e);
+                self.apply_override_with_precision(e, st.display_precision(&e.entity_id));
             }
         }
         entities
@@ -1378,6 +1403,7 @@ impl Client {
                     "custom_name": o.name,
                     "room": o.room,
                     "round": o.round,
+                    "display_precision": st.display_precision(&e.entity_id),
                 })
             })
             .collect();
