@@ -2811,3 +2811,25 @@ async fn shared_scene_alias_never_starts_an_arbitrary_script() {
     assert!(result["answer"].as_str().unwrap().contains("Уточни"), "{result}");
     assert!(server.state.posts.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn shared_device_alias_never_switches_two_rooms_at_once() {
+    let server = server(vec![entity("light.a", "off"), entity("light.b", "off")]).await;
+    let ha = HomeAssistant::new().unwrap();
+    let mut request = params(&server, "fast", json!("включи столик"), vec![]);
+    request["config"]["aliases"] = json!([
+        {"entity_id":"light.a","name":"столик","area":"Кухня"},
+        {"entity_id":"light.b","name":"столик","area":"Зал"}
+    ]);
+    request["room"] = json!("");
+    let result = ha.request(request.clone()).await.unwrap();
+    assert_ne!(result["ok"], true, "{result}");
+    assert!(server.state.posts.lock().unwrap().is_empty());
+
+    request["room"] = json!("Кухня");
+    let result = ha.request(request).await.unwrap();
+    assert_eq!(result["ok"], true, "{result}");
+    let calls = server.state.posts.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].1["entity_id"], "light.a");
+}

@@ -80,6 +80,15 @@ fn pick_entities<'a>(
                     alias_hits.push(*e);
                 }
             }
+            if alias_hits.len() > 1 {
+                // A shared voice name is not a request to operate every matching device.
+                if room.is_none() && !speaker_room.is_empty() {
+                    alias_hits.retain(|e| entity_room_hits(client, e, speaker_room));
+                }
+                if alias_hits.len() != 1 {
+                    return vec![];
+                }
+            }
             if !alias_hits.is_empty() {
                 return alias_hits;
             }
@@ -362,7 +371,10 @@ impl Client {
                     .iter()
                     .filter(|e| {
                         matches!(e.domain(), "scene" | "script")
-                            && (norm(e.name()) == norm(&name) || subset_stems(&q, &stems(e.name())))
+                            && !self.is_excluded(e)
+                            && (norm(e.name()) == norm(&name)
+                                || self.entity_aliases(&e.entity_id).iter().any(|a| norm(a) == norm(&name))
+                                || subset_stems(&q, &stems(e.name())))
                     })
                     .collect();
                 if hits.len() != 1 {
